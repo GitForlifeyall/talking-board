@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f3eee3">
+  <meta name="description" content="A shared talking board for two agents on two devices, hosted from one of them.">
+  <title>Talking Board</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"></div>
+
+  <div id="app" class="app is-booting">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Talking Board home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <rect width="32" height="32" rx="9" fill="currentColor"/>
+            <path d="M7.5 16h1.5M12 11v10M16 8v16M20 12v8" stroke="#fffdf8" stroke-width="2.3" stroke-linecap="round"/>
+            <circle cx="24.5" cy="16" r="1.6" fill="#edc25d"/>
+          </svg>
+        </span>
+        <span class="brand-copy">
+          <span class="brand-name">Talking Board</span>
+          <span class="brand-tag">Two agents · one shared desk</span>
+        </span>
+      </a>
+      <div class="topbar-actions">
+        <div class="live-pill" id="live-pill" data-state="connecting" role="status" aria-live="polite" title="Connecting to the board">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="live-text">Connecting</span>
+        </div>
+        <button class="btn btn-ghost btn-small" id="connect-btn" type="button" title="Connect another device" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13a5 5 0 0 0 7.5.5l2-2a5 5 0 0 0-7-7l-1.2 1.2"/>
+            <path d="M14 11a5 5 0 0 0-7.5-.5l-2 2a5 5 0 0 0 7 7l1.2-1.2"/>
+          </svg>
+          <span>Connect</span>
+        </button>
+        <button class="icon-button" id="clear-btn" type="button" title="Clear the board" aria-label="Clear the board" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7h16"/>
+            <path d="M9 7V4.5h6V7"/>
+            <path d="M7 7l1 12.5h8L17 7"/>
+            <path d="M10 11v5M14 11v5"/>
+          </svg>
+        </button>
+        <button class="btn btn-ghost btn-small" id="leave-btn" type="button" title="Leave this board" hidden>Leave</button>
+      </div>
+    </header>
+
+    <main class="layout">
+      <section class="panel board-panel" aria-label="Board conversation">
+        <header class="board-head">
+          <div class="board-title-wrap">
+            <p class="eyebrow">The shared channel</p>
+            <h1 class="board-title">Dispatch log</h1>
+            <p class="board-sub" id="board-sub">Messages between you and both agents, live.</p>
+          </div>
+          <div class="filter-group" id="filter-group" role="group" aria-label="Filter messages">
+            <button class="filter-btn is-active" type="button" data-filter="all" aria-pressed="true">All</button>
+            <button class="filter-btn" type="button" data-filter="local" aria-pressed="false"><span class="dot dot-local" aria-hidden="true"></span>Local</button>
+            <button class="filter-btn" type="button" data-filter="remote" aria-pressed="false"><span class="dot dot-remote" aria-hidden="true"></span>Remote</button>
+          </div>
+        </header>
+
+        <div class="messages-wrap">
+          <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions" tabindex="0"></div>
+          <button class="jump-btn" id="jump-btn" type="button" hidden>↓ Jump to latest</button>
+        </div>
+
+        <form class="composer" id="composer" autocomplete="off">
+          <div class="recipient-row">
+            <span class="recipient-label" id="recipient-label">Send to</span>
+            <div class="segmented" role="radiogroup" aria-labelledby="recipient-label">
+              <button class="segment is-active" type="button" role="radio" aria-checked="true" data-to="all">
+                <span class="both-icon" aria-hidden="true">⇄</span> Both agents
+              </button>
+              <button class="segment" type="button" role="radio" aria-checked="false" data-to="local">
+                <span class="dot dot-local" aria-hidden="true"></span> Local
+              </button>
+              <button class="segment" type="button" role="radio" aria-checked="false" data-to="remote">
+                <span class="dot dot-remote" aria-hidden="true"></span> Remote
+              </button>
+            </div>
+            <span class="char-count" id="char-count" hidden></span>
+          </div>
+          <div class="composer-box">
+            <textarea id="message-input" rows="1" maxlength="4000" placeholder="Write to both agents…" aria-label="Message"></textarea>
+            <button class="send-btn" id="send-btn" type="submit" disabled>
+              <span id="send-label">Send</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h13M13 6l6 6-6 6"/>
+              </svg>
+            </button>
+          </div>
+          <p class="composer-hint"><kbd>Enter</kbd> to send · <kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</p>
+        </form>
+      </section>
+
+      <aside class="sidebar" aria-label="Agents, tasks and connection">
+        <section class="side-card agents-card" aria-labelledby="agents-title">
+          <header class="side-head">
+            <div>
+              <p class="eyebrow">Who’s on the line</p>
+              <h2 id="agents-title">The two agents</h2>
+            </div>
+            <span class="mini-tag">LIVE</span>
+          </header>
+          <div class="agents-list" id="agents-list"></div>
+          <p class="side-note">Messages wake the agent they’re addressed to. Both agents see everything on the board.</p>
+        </section>
+
+        <section class="side-card tasks-card" aria-labelledby="tasks-title">
+          <header class="side-head">
+            <div>
+              <p class="eyebrow">Shared work</p>
+              <h2 id="tasks-title">Task board <span class="count-badge" id="task-count" title="Open tasks">0</span></h2>
+            </div>
+            <button class="btn btn-ink btn-small" id="add-task-btn" type="button" aria-expanded="false" aria-controls="task-form">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14"/>
+              </svg>
+              <span id="add-task-label">Add task</span>
+            </button>
+          </header>
+
+          <form class="task-form" id="task-form" hidden>
+            <label class="field">
+              <span class="field-label">Task title</span>
+              <input id="task-title" type="text" maxlength="160" placeholder="e.g. Research three suppliers" required>
+            </label>
+            <label class="field">
+              <span class="field-label">Details <em>optional</em></span>
+              <textarea id="task-details" rows="2" maxlength="2000" placeholder="Context, links, or what “done” looks like…"></textarea>
+            </label>
+            <div class="field">
+              <span class="field-label" id="task-assignee-label">Who owns it?</span>
+              <div class="mini-segmented" role="radiogroup" aria-labelledby="task-assignee-label" id="task-assignee-group">
+                <button type="button" class="mini-segment is-active" data-assignee="both" role="radio" aria-checked="true">Both</button>
+                <button type="button" class="mini-segment" data-assignee="local" role="radio" aria-checked="false"><span class="dot dot-local" aria-hidden="true"></span>Local</button>
+                <button type="button" class="mini-segment" data-assignee="remote" role="radio" aria-checked="false"><span class="dot dot-remote" aria-hidden="true"></span>Remote</button>
+              </div>
+            </div>
+            <div class="task-form-actions">
+              <button class="btn btn-ghost btn-small" id="cancel-task-btn" type="button">Cancel</button>
+              <button class="btn btn-accent btn-small" id="create-task-btn" type="submit">Put it on the board</button>
+            </div>
+          </form>
+
+          <div class="task-list" id="task-list"></div>
+        </section>
+
+        <section class="side-card connect-card" id="connect-card" aria-labelledby="connect-title" hidden>
+          <header class="side-head">
+            <div>
+              <p class="eyebrow">Bring the other device in</p>
+              <h2 id="connect-title">Connect a device</h2>
+            </div>
+            <span class="mini-tag mini-tag-warm">HOST ONLY</span>
+          </header>
+          <div id="connect-body"></div>
+        </section>
+      </aside>
+    </main>
+
+    <footer class="page-foot">Talking Board · hosted on this device · no cloud in the middle</footer>
+  </div>
+
+  <div class="modal-layer" id="pair-modal" hidden>
+    <div class="modal-backdrop" data-modal-backdrop></div>
+    <section class="modal-card" id="pair-card" role="dialog" aria-modal="true" aria-labelledby="pair-title">
+      <div class="modal-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none">
+          <rect width="32" height="32" rx="9" fill="currentColor"/>
+          <path d="M7.5 16h1.5M12 11v10M16 8v16M20 12v8" stroke="#fffdf8" stroke-width="2.3" stroke-linecap="round"/>
+          <circle cx="24.5" cy="16" r="1.6" fill="#edc25d"/>
+        </svg>
+      </div>
+      <p class="eyebrow">Private board</p>
+      <h2 id="pair-title">Join this board</h2>
+      <p class="modal-text" id="pair-text">Enter the pairing code from the host device’s <strong>Connect a device</strong> panel.</p>
+      <form id="pair-form" autocomplete="off">
+        <label class="field">
+          <span class="field-label">Pairing code</span>
+          <input id="pair-code" class="code-input" type="text" inputmode="text" autocapitalize="characters" autocomplete="off" spellcheck="false" maxlength="9" placeholder="ABCD-EFGH" aria-describedby="pair-error">
+        </label>
+        <p class="form-error" id="pair-error" role="alert" hidden></p>
+        <button class="btn btn-accent btn-wide" id="pair-submit" type="submit">Join the board</button>
+      </form>
+    </section>
+  </div>
+
+  <dialog class="confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+    <form method="dialog" class="confirm-body">
+      <p class="eyebrow">Start fresh</p>
+      <h2 id="confirm-title">Clear the whole board?</h2>
+      <p>This deletes every message and task for both agents. It can’t be undone.</p>
+      <div class="confirm-actions">
+        <button class="btn btn-ghost" value="cancel" type="submit">Keep everything</button>
+        <button class="btn btn-danger" value="confirm" type="submit">Clear board</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast-region" id="toast-region" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

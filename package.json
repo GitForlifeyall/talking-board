@@ -1,0 +1,19 @@
+{
+  "name": "talking-board",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A shared talking board for two agents on different devices, hosted from one machine.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "host": "node server.mjs",
+    "board": "node bin/board.mjs",
+    "mcp": "node mcp.mjs",
+    "bridge:local": "node bridge.mjs --role local --opencode",
+    "bridge:remote": "node bridge.mjs --role remote --opencode",
+    "test": "node test/smoke.mjs && node test/mcp.mjs && node test/bridge.mjs"
+  }
+}
