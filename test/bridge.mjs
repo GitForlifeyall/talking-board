@@ -257,3 +257,63 @@ test('bridge rejects a mismatched role token and bad invocations', async () => {
     await srv.close();
   }
 });
+
+test('bridge --webhook-port verifies signatures and passes full orchestrator prompt on promotion', async () => {
+  const srv = await startTestServer({ localBypass: true });
+  const stateDir = makeTempDir('tb-bridge-hook-');
+  const logFile = path.join(stateDir, 'fake-agent.log');
+  const secret = 'wh-secret-123';
+  let bridge;
+  try {
+    // Pick an available port by starting the bridge with --webhook-port 0 and parsing its log.
+    bridge = spawnBridge({
+      base: srv.base,
+      token: srv.config.remoteToken,
+      role: 'remote',
+      stateDir,
+      logFile,
+      extraArgs: ['--webhook-port', '0', '--webhook-host', '127.0.0.1', '--webhook-secret', secret],
+    });
+    const hookUrl = await waitFor(
+      () => {
+        const match = bridge.output.match(/on (http:\/\/127\.0\.0\.1:\d+\/hook)/);
+        return match ? match[1] : null;
+      },
+      { timeoutMs: 8000, label: `webhook listener startup (${bridge.output})` },
+    );
+
+    // Point remote agent's webhook at the bridge listener.
+    const setHook = await api(srv.base, 'PATCH', '/api/agents/remote', {
+      body: { webhook: { url: hookUrl, secret, enabled: true } },
+    });
+    assert.equal(setHook.status, 200);
+
+    // Bad signature must be rejected.
+    const badSig = await fetch(hookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Talking-Board-Signature': 'sha256=deadbeef' },
+      body: JSON.stringify({ agent: 'remote', items: [] }),
+    });
+    assert.equal(badSig.status, 401);
+
+    // Set shared workspace & project, then promote remote to orchestrator.
+    await api(srv.base, 'POST', '/api/workspace', { body: { path: 'G:\\Shared\\Team', label: 'Google Drive' } });
+    await api(srv.base, 'POST', '/api/project', { body: { name: 'orbital', branch: 'main' } });
+    await api(srv.base, 'POST', '/api/orchestrator', { body: { agent: 'remote' } });
+
+    await waitFor(
+      () => readLog(logFile).some((entry) => entry.prompt.includes('ORCHESTRATOR JOB')),
+      { timeoutMs: 10000, label: `orchestrator promotion wake (${bridge.output})` },
+    );
+    const entry = readLog(logFile).find((item) => item.prompt.includes('ORCHESTRATOR JOB'));
+    assert.equal(entry.role, 'remote');
+    assert.match(entry.prompt, /gh repo create/);
+    assert.match(entry.prompt, /G:\\Shared\\Team/);
+    assert.match(entry.prompt, /orbital/);
+    assert.deepEqual(entry.opencodeEnv, []);
+  } finally {
+    if (bridge) await bridge.stop();
+    await srv.close();
+    removeDir(stateDir);
+  }
+});

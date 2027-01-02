@@ -29,39 +29,51 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import http from 'node:http';
 import {
   BoardClient,
   PROJECT_ROOT,
-  ROLE_LABELS,
-  assigneeLabel,
-  displayName,
+  buildWakePrompt,
   envDataDir,
   resolveConnection,
-  targetLabel,
-  truncate,
+  summarizeWakeItem,
 } from './lib/client.mjs';
 
 const HELP = `Talking Board wake bridge
 
 Usage:
-  node bridge.mjs --role <local|remote> [connection options] (--opencode | --exec "<command>") [options]
+  node bridge.mjs --role <agent-id> [connection options] (--opencode | --exec "<command>") [options]
 
 Connection:
-  --role <role>         local or remote (normally required; may be inferred from the token)
+  --role <agent-id>     Any agent id on the board (normally inferred from the token)
   --url <url>           Board URL (default: TALKING_BOARD_URL, else local config)
   --token <token>       Agent token (default: TALKING_BOARD_TOKEN, else local config)
   TALKING_BOARD_URL / TALKING_BOARD_TOKEN are also read from the environment.
+  Run one bridge per agent identity. Several bridges can share one computer.
+
+Trigger mode (how the bridge learns about updates):
+  (default)             Listen to the board over SSE — push, no polling, no tokens spent.
+  --webhook-port <port> Listen on an HTTP endpoint instead. Point the agent's board webhook
+                        at http://<this-machine>:<port>/hook (set it from the host UI/CLI).
+  --webhook-host <ip>   Interface for the webhook listener (default 0.0.0.0).
+  --webhook-secret <s>  Shared secret; verifies X-Talking-Board-Signature (HMAC-SHA256).
 
 Agent runner:
   --opencode            Run the OpenCode CLI with the Talking Board MCP server attached.
-  --session <name>      OpenCode session name (default: talking-board-<role>; reused each wake).
+  --session <name>      OpenCode session name (default: talking-board-<agent-id>; reused each wake).
   --model <id>          OpenCode model, e.g. provider/model (default: OpenCode's default model).
   --agent <name>        OpenCode agent name (optional).
   --cwd <dir>           Working directory for the agent command. In --opencode mode, omitting
-                        this creates agents/<role>/opencode.json and runs there.
+                        this creates agents/<agent-id>/opencode.json and runs there.
   --exec "<command>"    Run a custom shell command on each wake instead of OpenCode.
                         It receives TALKING_BOARD_URL, TALKING_BOARD_TOKEN,
-                        TALKING_BOARD_ROLE, TALKING_BOARD_PROMPT, TALKING_BOARD_WAKE_ITEMS.
+                        TALKING_BOARD_ROLE, TALKING_BOARD_AGENT_ID, TALKING_BOARD_AGENT_NAME,
+                        TALKING_BOARD_PROMPT, TALKING_BOARD_PROMPT_FILE,
+                        TALKING_BOARD_WAKE_ITEMS. In the command string, {promptFile}, {agent},
+                        {agentName}, {role} are replaced with safe values.
+                        Works for Codex, AntiGravity, or any CLI agent:
+                          node bridge.mjs --role codex --exec "codex exec --full-auto {promptFile}"
 
 Options:
   --catch-up            Process wake items that are already on the board (first run or offline).
@@ -69,15 +81,16 @@ Options:
   --help                Show this help.
 
 Examples:
-  node bridge.mjs --role local --opencode
-  node bridge.mjs --role remote --url http://192.168.1.9:4317 --token <remote-token> --opencode
-  OPENCODE_BIN=/path/to/opencode node bridge.mjs --role remote --opencode --session board-remote
+  node bridge.mjs --role opencode --opencode
+  node bridge.mjs --role codex --opencode
+  node bridge.mjs --role agy --url http://192.168.1.9:4317 --token <token> --exec "python my_agent.py"
+  node bridge.mjs --role codex --token <token> --webhook-port 4400 --webhook-secret <secret> --exec "codex exec --full-auto {promptFile}"
 `;
 
 class BridgeError extends Error {}
 
 function parseArgs(argv) {
-  const valueOpts = ['role', 'url', 'token', 'session', 'model', 'agent', 'cwd', 'exec'];
+  const valueOpts = ['role', 'url', 'token', 'session', 'model', 'agent', 'cwd', 'exec', 'webhook-port', 'webhook-host', 'webhook-secret'];
   const flagOpts = ['opencode', 'catch-up', 'quiet', 'help'];
   const opts = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -122,9 +135,12 @@ if (opts.opencode && opts.exec) {
   console.error('Use either --opencode or --exec, not both.');
   process.exit(2);
 }
-if (opts.role && opts.role !== 'local' && opts.role !== 'remote') {
-  console.error('--role must be "local" or "remote".');
-  process.exit(2);
+if (opts['webhook-port'] !== undefined) {
+  const port = Number(opts['webhook-port']);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    console.error('--webhook-port must be a port number.');
+    process.exit(2);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -180,6 +196,8 @@ process.on('SIGTERM', () => stop(0));
 let connection;
 let client;
 let role;
+let agentName = '';
+let latestBoard = null;
 let stateDir;
 let stateFile;
 let lastSeq = 0;
@@ -213,27 +231,17 @@ function saveCursorState() {
 // ---------------------------------------------------------------------------
 // Prompting the woken agent
 // ---------------------------------------------------------------------------
-function summarizeItem(item) {
-  if (item.type === 'message') {
-    return `#${item.seq} message from ${displayName(item.actor)} to ${targetLabel(item.to)}: "${truncate(item.text, 500)}"`;
-  }
-  const what = item.type.replace('task.', 'task ');
-  const details = item.details ? ` — ${truncate(item.details, 300)}` : '';
-  return `#${item.seq} ${what} by ${displayName(item.actor)}: [${item.taskId}] "${item.title || ''}" — status ${item.status || 'n/a'}, assigned to ${assigneeLabel(item.assignee)}${details}`;
+function buildPrompt(items) {
+  return buildWakePrompt({
+    role,
+    agentName,
+    items,
+    board: latestBoard,
+    itemLines: items.map((item) => summarizeWakeItem(item, latestBoard)),
+  });
 }
 
-function buildPrompt(forRole, items) {
-  const lines = [];
-  lines.push(`Talking Board wake-up for the ${ROLE_LABELS[forRole]}.`);
-  lines.push(`You have ${items.length} new item${items.length === 1 ? '' : 's'} addressed to you:`);
-  for (const item of items) lines.push(`- ${summarizeItem(item)}`);
-  lines.push('');
-  lines.push('Use the talking-board tools (board_read first) to see the full board. Then act: reply to whoever needs you with board_send, and create or update tasks with board_create_task / board_update_task so the shared board reflects the real state of the work. Be concise and concrete.');
-  lines.push('Do not call board_wait during this wake-up; finish your turn once you have responded and updated the board.');
-  return lines.join('\n');
-}
-
-function childEnv(prompt, items) {
+function childEnv(prompt, items, promptFile) {
   const env = { ...process.env };
   // Avoid leaking this process's OpenCode session markers into the nested CLI.
   for (const key of ['OPENCODE', 'OPENCODE_SESSION_ID', 'OPENCODE_CLIENT', 'OPENCODE_TERMINAL', 'OPENCODE_PTY']) {
@@ -242,7 +250,10 @@ function childEnv(prompt, items) {
   env.TALKING_BOARD_URL = connection.url;
   env.TALKING_BOARD_TOKEN = connection.token;
   env.TALKING_BOARD_ROLE = role;
+  env.TALKING_BOARD_AGENT_ID = role;
+  env.TALKING_BOARD_AGENT_NAME = agentName;
   env.TALKING_BOARD_PROMPT = prompt;
+  env.TALKING_BOARD_PROMPT_FILE = promptFile;
   env.TALKING_BOARD_WAKE_ITEMS = JSON.stringify(items);
   return env;
 }
@@ -408,7 +419,18 @@ function runChild(command, args, { cwd, env, shell = false }) {
 let opencode = null;
 
 async function runAgent(prompt, items) {
-  const env = childEnv(prompt, items);
+  try {
+    mkdirSync(stateDir, { recursive: true });
+  } catch {
+    /* ignore */
+  }
+  const promptFile = path.join(stateDir, `prompt-${role}.md`);
+  try {
+    writeFileSync(promptFile, prompt, 'utf8');
+  } catch (error) {
+    warn(`! Could not write prompt file: ${error.message}`);
+  }
+  const env = childEnv(prompt, items, promptFile);
   if (opencode) {
     const args = ['run', '--session', opencode.session, '--auto'];
     if (opts.model) args.push('--model', opts.model);
@@ -416,7 +438,12 @@ async function runAgent(prompt, items) {
     args.push(prompt);
     return runChild(opencode.bin, args, { cwd: opencode.cwd, env });
   }
-  return runChild(opts.exec, undefined, { cwd: opts.cwd ? path.resolve(opts.cwd) : process.cwd(), env, shell: true });
+  const command = String(opts.exec)
+    .replaceAll('{promptFile}', promptFile)
+    .replaceAll('{agent}', role)
+    .replaceAll('{role}', role)
+    .replaceAll('{agentName}', agentName);
+  return runChild(command, undefined, { cwd: opts.cwd ? path.resolve(opts.cwd) : process.cwd(), env, shell: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -444,8 +471,8 @@ async function startRun() {
   if (running || stopping || queue.length === 0) return;
   const items = queue.splice(0, queue.length);
   running = true;
-  const prompt = buildPrompt(role, items);
-  log(`▶ Waking ${ROLE_LABELS[role]} with ${items.length} new item${items.length === 1 ? '' : 's'}: ${items.map((item) => `#${item.seq} ${item.type}`).join(', ')}`);
+  const prompt = buildPrompt(items);
+  log(`▶ Waking ${agentName} with ${items.length} new item${items.length === 1 ? '' : 's'}: ${items.map((item) => `#${item.seq} ${item.type}`).join(', ')}`);
   const startedAt = Date.now();
   try {
     const code = await runAgent(prompt, items);
@@ -528,6 +555,8 @@ function onState(state) {
     fatal(`This bridge is for the ${role} agent, but the token belongs to "${actualRole}". Use the right token or role.`);
     return;
   }
+  latestBoard = state;
+  if (state.agents?.[role]?.name) agentName = state.agents[role].name;
   if (state.board?.id) boardId = state.board.id;
   const seq = Number.isInteger(state.board?.seq) ? state.board.seq : lastSeq;
   if (seq < lastSeq) {
@@ -591,7 +620,7 @@ async function streamEvents() {
         }
         throw new Error(detail || `HTTP ${response.status}`);
       }
-      log(`Connected to ${connection.url} as ${ROLE_LABELS[role]} — listening for wake-ups.`);
+      log(`Connected to ${connection.url} as ${agentName} (${role}) — listening for wake-ups.`);
       backoff = 1000;
 
       const reader = response.body.getReader();
@@ -622,6 +651,92 @@ async function streamEvents() {
 }
 
 // ---------------------------------------------------------------------------
+// Webhook listener (optional trigger mode)
+// ---------------------------------------------------------------------------
+let webhookServer = null;
+
+function startWebhookServer() {
+  const port = Number(opts['webhook-port']);
+  const host = opts['webhook-host'] || '0.0.0.0';
+  const secret = opts['webhook-secret'] || process.env.TALKING_BOARD_WEBHOOK_SECRET || '';
+  const seen = new Set();
+  const respond = (res, status, payload) => {
+    if (res.writableEnded) return;
+    const body = JSON.stringify(payload);
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
+    res.end(body);
+  };
+  webhookServer = http.createServer((req, res) => {
+    if (req.method !== 'POST') {
+      respond(res, 405, { error: 'POST only' });
+      return;
+    }
+    const chunks = [];
+    let size = 0;
+    let tooBig = false;
+    req.on('data', (chunk) => {
+      if (tooBig) return;
+      size += chunk.length;
+      if (size > 512 * 1024) {
+        tooBig = true;
+        respond(res, 413, { error: 'Payload too large' });
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('error', () => respond(res, 400, { error: 'Bad request' }));
+    req.on('end', () => {
+      if (tooBig) return;
+      const raw = Buffer.concat(chunks);
+      if (secret) {
+        const expected = `sha256=${crypto.createHmac('sha256', secret).update(raw).digest('hex')}`;
+        const given = String(req.headers['x-talking-board-signature'] || '');
+        const a = Buffer.from(given);
+        const b = Buffer.from(expected);
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+          respond(res, 401, { error: 'Bad signature' });
+          return;
+        }
+      }
+      let payload;
+      try {
+        payload = JSON.parse(raw.toString('utf8'));
+      } catch {
+        respond(res, 400, { error: 'Invalid JSON' });
+        return;
+      }
+      if (!payload || payload.agent !== role) {
+        respond(res, 422, { error: `This listener is for ${role}.` });
+        return;
+      }
+      if (payload.id && seen.has(payload.id)) {
+        respond(res, 200, { ok: true, duplicate: true });
+        return;
+      }
+      if (payload.id) {
+        seen.add(payload.id);
+        if (seen.size > 500) seen.delete(seen.values().next().value);
+      }
+      if (payload.board) latestBoard = payload.board;
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      respond(res, 202, { ok: true, queued: items.length });
+      if (items.length > 0) enqueue(items);
+    });
+  });
+  webhookServer.on('error', (error) => {
+    warn(`! Webhook listener failed: ${error.message}`);
+    process.exit(1);
+  });
+  webhookServer.listen(port, host, () => {
+    const address = webhookServer.address();
+    const shownHost = host === '0.0.0.0' || host === '::' ? 'localhost' : host;
+    log(`Webhook listener for ${agentName} (${role}) on http://${shownHost}:${address.port}/hook`);
+    log(`Register it from the host: node bin/board.mjs set-webhook ${role} --url http://<this-machine-ip>:${address.port}/hook${secret ? ' --secret <secret>' : ''}`);
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 async function main() {
@@ -637,19 +752,28 @@ async function main() {
     throw new BridgeError(error.message);
   }
   role = initialState.auth?.role;
-  if (role !== 'local' && role !== 'remote') {
-    throw new BridgeError('This token belongs to the human operator, not an agent. Use an agent token (local or remote).');
+  if (!role || role === 'human' || !initialState.agents?.[role]) {
+    throw new BridgeError('This token belongs to the human operator, not an agent. Use an agent token.');
   }
+  agentName = initialState.agents[role].name || role;
+  latestBoard = initialState;
   connection.role = role;
 
   if (opts.role && opts.role !== role) {
     warn(`Note: --role ${opts.role} was given, but the token belongs to the ${role} agent. Continuing as ${role}.`);
   }
 
-  if (opts.opencode) opencode = prepareOpenCodeWorkspace(role);
-
   stateDir = process.env.TALKING_BOARD_STATE_DIR || envDataDir();
   stateFile = path.join(stateDir, `bridge-${role}.json`);
+
+  if (opts.opencode) opencode = prepareOpenCodeWorkspace(role);
+
+  if (opts['webhook-port'] !== undefined) {
+    log(`Runner: ${opencode ? `OpenCode (${path.basename(opencode.bin)}, session "${opencode.session}", cwd ${opencode.cwd})` : `exec: ${opts.exec}`}`);
+    startWebhookServer();
+    return;
+  }
+
   const firstSeq = Number.isInteger(initialState.board?.seq) ? initialState.board.seq : 0;
   boardId = initialState.board?.id || null;
   const saved = loadCursorState();

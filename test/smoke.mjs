@@ -8,6 +8,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import http from 'node:http';
+import crypto from 'node:crypto';
 import {
   api,
   cleanEnv,
@@ -643,6 +645,116 @@ test('CLI reads and sends through the board API', async () => {
     assert.equal(bad.code, 1);
     assert.match(bad.stderr, /--to must be one of/);
   } finally {
+    await srv.close();
+  }
+});
+
+test('multi-agent roster, goal, orchestrator, workspace, project and webhooks work end-to-end', async () => {
+  const srv = await startTestServer({ localBypass: true });
+  const receivedHooks = [];
+  const hookServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      receivedHooks.push({
+        headers: req.headers,
+        raw: raw.toString('utf8'),
+        body: JSON.parse(raw.toString('utf8')),
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"ok":true}');
+    });
+  });
+  await new Promise((resolve) => hookServer.listen(0, '127.0.0.1', resolve));
+  const hookUrl = `http://127.0.0.1:${hookServer.address().port}/hook`;
+  const hookSecret = 'test-hook-secret';
+
+  try {
+    // Non-host cannot add agents.
+    assert.equal((await api(srv.base, 'POST', '/api/agents', { token: srv.config.localToken, body: { name: 'Codex' } })).status, 403);
+
+    // Host adds a third agent with a webhook.
+    const added = await api(srv.base, 'POST', '/api/agents', {
+      body: { id: 'codex', name: 'Codex', tool: 'Codex', device: 'Dev-PC', accent: 'violet' },
+    });
+    assert.equal(added.status, 201);
+    const codexToken = added.data.agent.token;
+    assert.ok(codexToken);
+
+    const hooked = await api(srv.base, 'PATCH', '/api/agents/codex', {
+      body: { webhook: { url: hookUrl, secret: hookSecret, enabled: true } },
+    });
+    assert.equal(hooked.status, 200);
+
+    // Workspace & project validation and updates.
+    assert.equal((await api(srv.base, 'POST', '/api/project', { body: { name: 'bad', repo: 'not a valid repo!' } })).status, 400);
+    assert.equal((await api(srv.base, 'POST', '/api/workspace', { token: codexToken, body: { path: 'G:\\nope' } })).status, 403);
+
+    const ws = await api(srv.base, 'POST', '/api/workspace', {
+      body: { path: 'G:\\Shared Drives\\Apps', label: 'Google Drive', provider: 'Google Drive', notes: 'Mounted on all PCs' },
+    });
+    assert.equal(ws.status, 200);
+    assert.equal(ws.data.workspace.path, 'G:\\Shared Drives\\Apps');
+
+    const proj = await api(srv.base, 'POST', '/api/project', {
+      body: { name: 'demo-app', repo: '', branch: 'main', folder: 'demo-app' },
+    });
+    assert.equal(proj.status, 200);
+    assert.equal(proj.data.project.name, 'demo-app');
+
+    // Promote codex to orchestrator — webhook should fire with HMAC signature + full orchestrator prompt.
+    const promoted = await api(srv.base, 'POST', '/api/orchestrator', { body: { agent: 'codex' } });
+    assert.equal(promoted.status, 200);
+    assert.equal(promoted.data.orchestrator, 'codex');
+
+    await waitFor(
+      () => receivedHooks.some((h) => h.body.event === 'orchestrator.changed'),
+      { timeoutMs: 5000, label: 'codex orchestrator webhook delivery' },
+    );
+    const orchHook = receivedHooks.find((h) => h.body.event === 'orchestrator.changed');
+    const expectedSig = `sha256=${crypto.createHmac('sha256', hookSecret).update(orchHook.raw).digest('hex')}`;
+    assert.equal(orchHook.headers['x-talking-board-signature'], expectedSig);
+    assert.equal(orchHook.headers['x-talking-board-agent'], 'codex');
+    assert.equal(orchHook.body.agent, 'codex');
+    assert.match(orchHook.body.prompt, /ORCHESTRATOR JOB/);
+    assert.match(orchHook.body.prompt, /gh repo create/);
+    assert.match(orchHook.body.prompt, /G:\\Shared Drives\\Apps/);
+    assert.match(orchHook.body.prompt, /demo-app/);
+
+    // Clear board clears goal, keeps workspace/project/orchestrator.
+    await api(srv.base, 'POST', '/api/goal', { body: { text: 'Temp goal' } });
+    const cleared = await api(srv.base, 'POST', '/api/board/clear', { body: {} });
+    assert.equal(cleared.status, 200);
+    assert.equal(cleared.data.state.goal, null);
+    assert.equal(cleared.data.state.workspace.path, 'G:\\Shared Drives\\Apps');
+    assert.equal(cleared.data.state.project.name, 'demo-app');
+    assert.equal(cleared.data.state.orchestrator, 'codex');
+
+    // Deleting the current orchestrator reassigns it and notifies remaining agents.
+    const removed = await api(srv.base, 'DELETE', '/api/agents/codex');
+    assert.equal(removed.status, 200);
+    assert.equal(removed.data.state.orchestrator, 'local');
+    assert.equal((await api(srv.base, 'GET', '/api/state', { token: codexToken })).status, 401);
+
+    // Wait delivery check: consumePending includes prompt field.
+    await api(srv.base, 'POST', '/api/messages', { body: { text: 'Check prompt field', to: 'local' } });
+    const waitRes = await api(srv.base, 'POST', '/api/inbox/wait', { token: srv.config.localToken, body: { timeoutSeconds: 0 } });
+    assert.equal(waitRes.data.woken, true);
+    assert.match(waitRes.data.prompt, /ORCHESTRATOR JOB/);
+    assert.match(waitRes.data.prompt, /Check prompt field/);
+
+    // Enforce MAX_AGENTS = 24.
+    const currentCount = Object.keys((await api(srv.base, 'GET', '/api/state')).data.agents).length;
+    for (let i = currentCount; i < 24; i += 1) {
+      const r = await api(srv.base, 'POST', '/api/agents', { body: { id: `bot${i}`, name: `Bot ${i}` } });
+      assert.equal(r.status, 201);
+    }
+    const overflow = await api(srv.base, 'POST', '/api/agents', { body: { id: 'overflow', name: 'Overflow' } });
+    assert.equal(overflow.status, 400);
+    assert.match(overflow.data.error, /maximum of 24/);
+  } finally {
+    await new Promise((resolve) => hookServer.close(resolve));
     await srv.close();
   }
 });

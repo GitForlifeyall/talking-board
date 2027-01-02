@@ -148,7 +148,16 @@ test('MCP server exposes board tools and drives an agent workflow', async () => 
     const tools = list.result.tools;
     assert.deepEqual(
       tools.map((tool) => tool.name).sort(),
-      ['board_create_task', 'board_read', 'board_send', 'board_update_task', 'board_wait'],
+      [
+        'board_create_task',
+        'board_read',
+        'board_send',
+        'board_set_goal',
+        'board_set_orchestrator',
+        'board_set_project',
+        'board_update_task',
+        'board_wait',
+      ],
     );
     for (const tool of tools) {
       assert.equal(tool.inputSchema.type, 'object');
@@ -350,13 +359,93 @@ test('MCP server discovers the local agent token from data/config.json', async (
     assert.match(text, /YOU: Local Agent \(role: local, device: This device\)/);
     assert.match(text, /PARTNER: Remote Agent \(role: remote\)/);
     const sent = await harness.callTool('board_send', { text: 'Local default target' });
-    assert.match(toolText(sent), /^Sent to everyone \(partner agent \+ human\)\./);
+    assert.match(toolText(sent), /^Sent to everyone \(other agents \+ human\)\./);
     const state = (await api(srv.base, 'GET', '/api/state', { token: srv.config.localToken })).data;
     assert.equal(state.messages[0].author, 'local');
     assert.equal(state.messages[0].to, 'all');
   } finally {
     const exit = await harness.close();
     assert.equal(exit?.code, 0, `stderr: ${harness.stderr}`);
+    await srv.close();
+  }
+});
+
+test('MCP orchestrator tools manage goal, project/GitHub repo, and handover', async () => {
+  const srv = await startTestServer({ localBypass: true });
+  const localHarness = new McpHarness(
+    cleanEnv({
+      TALKING_BOARD_DATA: srv.dataDir,
+      TALKING_BOARD_URL: srv.base,
+      TALKING_BOARD_TOKEN: srv.config.localToken,
+      TALKING_BOARD_ROLE: 'local',
+    }),
+    'mcp-local',
+  );
+  const remoteHarness = new McpHarness(
+    cleanEnv({
+      TALKING_BOARD_DATA: srv.dataDir,
+      TALKING_BOARD_URL: srv.base,
+      TALKING_BOARD_TOKEN: srv.config.remoteToken,
+      TALKING_BOARD_ROLE: 'remote',
+    }),
+    'mcp-remote',
+  );
+  try {
+    await initialize(localHarness);
+    await initialize(remoteHarness);
+
+    // Host sets shared workspace so agents see it.
+    const ws = await api(srv.base, 'POST', '/api/workspace', {
+      body: { path: 'G:\\Shared Drives\\Team', label: 'Team Drive', provider: 'Google Drive' },
+    });
+    assert.equal(ws.status, 200);
+
+    // Non-orchestrator (remote) cannot set goal, project, or orchestrator.
+    const deniedGoal = await remoteHarness.callTool('board_set_goal', { text: 'Nope' });
+    assert.equal(deniedGoal.result.isError, true);
+    assert.match(toolText(deniedGoal), /orchestrator/i);
+    const deniedProject = await remoteHarness.callTool('board_set_project', { name: 'nope' });
+    assert.equal(deniedProject.result.isError, true);
+
+    // Default orchestrator (local) sets goal and project.
+    const goalRes = await localHarness.callTool('board_set_goal', { text: 'Ship v2 board', details: 'Green tests' });
+    assert.equal(goalRes.result.isError, false);
+    assert.match(toolText(goalRes), /Shared goal set: "Ship v2 board"/);
+
+    const projRes = await localHarness.callTool('board_set_project', {
+      name: 'talking-board',
+      repo: 'owner/talking-board',
+      branch: 'main',
+      folder: 'talking-board',
+      details: 'Zero deps Node ESM',
+    });
+    assert.equal(projRes.result.isError, false);
+    assert.match(toolText(projRes), /Project recorded: talking-board \(owner\/talking-board\) on main/);
+
+    // Local (orchestrator) board_read includes workspace, project, goal, and orchestrator prompt.
+    const orchRead = toolText(await localHarness.callTool('board_read', {}));
+    assert.match(orchRead, /\[ORCHESTRATOR\]/);
+    assert.match(orchRead, /G:\\Shared Drives\\Team/);
+    assert.match(orchRead, /owner\/talking-board/);
+    assert.match(orchRead, /ORCHESTRATOR JOB/);
+    assert.match(orchRead, /gh repo create/);
+
+    // Hand over orchestrator role to remote.
+    const handover = await localHarness.callTool('board_set_orchestrator', { agent: 'remote' });
+    assert.equal(handover.result.isError, false);
+    assert.match(toolText(handover), /Orchestrator is now Remote Agent \(remote\)/);
+
+    // Now remote sees the orchestrator job and can steer; local cannot.
+    const remoteRead = toolText(await remoteHarness.callTool('board_read', {}));
+    assert.match(remoteRead, /ORCHESTRATOR JOB/);
+    assert.match(remoteRead, /gh repo create/);
+    const localDenied = await localHarness.callTool('board_set_goal', { text: 'Old orch tries' });
+    assert.equal(localDenied.result.isError, true);
+    const remoteGoal = await remoteHarness.callTool('board_set_goal', { text: 'New orch goal' });
+    assert.equal(remoteGoal.result.isError, false);
+  } finally {
+    await localHarness.close();
+    await remoteHarness.close();
     await srv.close();
   }
 });

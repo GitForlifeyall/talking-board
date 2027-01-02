@@ -18,14 +18,17 @@ import {
   targetLabel,
 } from './lib/client.mjs';
 
-const SERVER_INFO = { name: 'talking-board', title: 'Talking Board', version: '1.0.0' };
+const SERVER_INFO = { name: 'talking-board', title: 'Talking Board', version: '2.0.0' };
+
+const ASSIGNEE_DESCRIPTION =
+  'Who owns the task: "me" (default), "other" (the other agent on a two-agent board), "both"/"all" (every agent), or a specific agent id/name. Creating/updating wakes the assignees.';
 
 const TOOLS = [
   {
     name: 'board_read',
     title: 'Read the shared board',
     description:
-      'Read the shared Talking Board: who you are, your partner agent, recent messages, and tasks. Call this first whenever you need context.',
+      'Read the shared Talking Board: who you are, the team of agents, the current orchestrator, the shared goal, recent messages, and tasks. Call this first whenever you need context.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -50,7 +53,7 @@ const TOOLS = [
     name: 'board_send',
     title: 'Post a message',
     description:
-      'Post a message to the shared board. to="other" wakes the partner agent directly; to="human" reports to the operator without waking the partner; to="all" (default) wakes the partner and notifies the operator. The human operator sees every message.',
+      'Post a message to the shared board. to="all" (default) wakes every other agent and notifies the human; to="other" wakes the other agent on a two-agent board; to="human" reports to the operator without waking anyone; or use a specific agent id/name. The human operator sees every message.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -58,9 +61,8 @@ const TOOLS = [
         text: { type: 'string', minLength: 1, maxLength: 4000, description: 'Message text. Be concise and actionable.' },
         to: {
           type: 'string',
-          enum: ['all', 'other', 'human'],
           default: 'all',
-          description: 'Recipient: all (default), other (partner agent), or human (operator only).',
+          description: 'Recipient: all (default), other, human, or a specific agent id/name (see board_read for the team).',
         },
       },
       required: ['text'],
@@ -71,7 +73,7 @@ const TOOLS = [
     name: 'board_wait',
     title: 'Wait for new activity',
     description:
-      'Long-poll until a message or task change addressed to you arrives, or the timeout passes. A message wakes you if it is to "all" or to you. Tasks wake you when you are assigned, created them, or the change is a hand-off to you. After woken=true, act on the items, reply/update the board, then call board_wait again to keep listening. Do NOT call board_wait when you were started by the wake bridge (your prompt says "wake-up"); finish your turn instead.',
+      'Long-poll until a message, goal, orchestrator, or task change addressed to you arrives, or the timeout passes. Prefer being triggered by a webhook or the wake bridge instead of looping on board_wait when possible — each call costs model tokens. Do NOT call board_wait when you were started by a wake-up/webhook; finish your turn instead.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -90,15 +92,14 @@ const TOOLS = [
   {
     name: 'board_create_task',
     title: 'Create a shared task',
-    description:
-      'Add a task to the shared task board. assignee: "me" (default), "other" (partner agent), or "both". Creating a task for the partner or both wakes them.',
+    description: `Add a task to the shared task board. ${ASSIGNEE_DESCRIPTION}`,
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
       properties: {
         title: { type: 'string', minLength: 1, maxLength: 160, description: 'Short, clear task title.' },
         details: { type: 'string', maxLength: 2000, description: 'Optional context, acceptance criteria, links, or notes.' },
-        assignee: { type: 'string', enum: ['me', 'other', 'both'], default: 'me', description: 'Who owns the task.' },
+        assignee: { type: 'string', default: 'me', description: ASSIGNEE_DESCRIPTION },
       },
       required: ['title'],
       additionalProperties: false,
@@ -108,7 +109,7 @@ const TOOLS = [
     name: 'board_update_task',
     title: 'Update a shared task',
     description:
-      'Update a task on the shared board. Move it to "doing" when you start, "blocked" if stuck (explain in details or a message), and "done" when finished. Change assignee to "me", "other" or "both" to hand it off or share it. Any change is broadcast live and wakes the other participants involved.',
+      'Update a task on the shared board. Move it to "doing" when you start, "blocked" if stuck (explain in details or a message), and "done" when finished. Change assignee to hand it off or share it ("me", "other", "both"/"all", or an agent id/name). Any change is broadcast live and wakes the participants involved.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -117,9 +118,59 @@ const TOOLS = [
         title: { type: 'string', minLength: 1, maxLength: 160 },
         details: { type: 'string', maxLength: 2000 },
         status: { type: 'string', enum: ['todo', 'doing', 'blocked', 'done'] },
-        assignee: { type: 'string', enum: ['me', 'other', 'both'], description: 'New owner.' },
+        assignee: { type: 'string', description: ASSIGNEE_DESCRIPTION },
       },
       required: ['id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'board_set_goal',
+    title: 'Set the shared goal',
+    description:
+      'Set or replace the single shared goal that the whole team works towards. Only the human operator and the current orchestrator can change it. Wakes every other agent.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', minLength: 1, maxLength: 1200, description: 'The shared goal, stated clearly and concretely.' },
+        details: { type: 'string', maxLength: 2000, description: 'Optional success criteria, constraints, or context.' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'board_set_orchestrator',
+    title: 'Hand over the orchestrator role',
+    description:
+      'Choose which agent is the orchestrator. The human operator can change this at any time; an agent can only do it while it is the current orchestrator (to hand the role over). Wakes the team.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent: { type: 'string', minLength: 1, description: 'Agent id or name to become the orchestrator.' },
+      },
+      required: ['agent'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'board_set_project',
+    title: 'Record the project and GitHub repo',
+    description:
+      'Record the current project and its GitHub repository so every agent knows where to pull and push. By default every new project gets a GitHub repo in the shared drive workspace; the human operator or the orchestrator can update this. Wakes the team.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', minLength: 1, maxLength: 100, description: 'Project name.' },
+        repo: { type: 'string', maxLength: 400, description: 'GitHub repo URL or owner/name.' },
+        branch: { type: 'string', maxLength: 100, description: 'Shared branch (default main).' },
+        folder: { type: 'string', maxLength: 200, description: 'Project folder inside the shared workspace.' },
+        details: { type: 'string', maxLength: 2000, description: 'Optional notes, conventions, or setup instructions.' },
+      },
+      required: ['name'],
       additionalProperties: false,
     },
   },
@@ -150,9 +201,9 @@ async function callTool(name, args = {}) {
     case 'board_send': {
       const text = requireString(args.text, 'text');
       const to = args.to === undefined ? 'all' : args.to;
-      if (!['all', 'other', 'human'].includes(to)) throw new Error('to must be one of: all, other, human.');
-      const message = await board.sendMessage({ text, to });
-      const target = message.to === 'all' ? 'everyone (partner agent + human)' : targetLabel(message.to);
+      if (typeof to !== 'string' || !to.trim()) throw new Error('to must be one of: all, other, human, or an agent id/name.');
+      const message = await board.sendMessage({ text, to: to.trim() });
+      const target = message.to === 'all' ? 'everyone (other agents + human)' : targetLabel(message.to, board.agents);
       return `Sent to ${target}. Message id: ${message.id} (seq ${message.seq}).`;
     }
     case 'board_wait': {
@@ -167,7 +218,7 @@ async function callTool(name, args = {}) {
         details: typeof args.details === 'string' ? args.details : '',
         assignee: args.assignee || 'me',
       });
-      return `Created ${formatTaskLine(task)}${task.details ? `\nDetails: ${task.details}` : ''}`;
+      return `Created ${formatTaskLine(task, board.agents)}${task.details ? `\nDetails: ${task.details}` : ''}`;
     }
     case 'board_update_task': {
       const id = requireString(args.id, 'id');
@@ -186,7 +237,30 @@ async function callTool(name, args = {}) {
       if (args.assignee !== undefined) patch.assignee = args.assignee;
       if (Object.keys(patch).length === 1) throw new Error('Provide at least one field to update.');
       const task = await board.updateTask(patch);
-      return `Updated ${formatTaskLine(task)}.`;
+      return `Updated ${formatTaskLine(task, board.agents)}.`;
+    }
+    case 'board_set_goal': {
+      const text = requireString(args.text, 'text');
+      const details = args.details === undefined ? undefined : String(args.details);
+      const goal = await board.setGoal({ text, details });
+      return `Shared goal set: "${goal.text}"${goal.details ? `\nDetails: ${goal.details}` : ''}\nAll other agents were notified.`;
+    }
+    case 'board_set_orchestrator': {
+      const agent = requireString(args.agent, 'agent');
+      const orchestrator = await board.setOrchestrator(agent.trim());
+      const name = board.agents?.[orchestrator]?.name || orchestrator;
+      return `Orchestrator is now ${name} (${orchestrator}). The team was notified.`;
+    }
+    case 'board_set_project': {
+      const name = requireString(args.name, 'name');
+      const project = await board.setProject({
+        name,
+        repo: args.repo === undefined ? '' : String(args.repo),
+        branch: args.branch === undefined ? 'main' : String(args.branch),
+        folder: args.folder === undefined ? '' : String(args.folder),
+        details: args.details === undefined ? '' : String(args.details),
+      });
+      return `Project recorded: ${project.name}${project.repo ? ` (${project.repo})` : ' (no repo URL yet — create one with gh repo create by default)'}${project.branch ? ` on ${project.branch}` : ''}. The team was notified.`;
     }
     default:
       throw new Error(`Unknown tool: ${name}`);
@@ -224,7 +298,7 @@ async function handleMessage(message) {
           capabilities: { tools: { listChanged: false } },
           serverInfo: SERVER_INFO,
           instructions:
-            'Talking Board is a shared message + task board for a human operator and two agents (Local Agent and Remote Agent). Use board_read for context, board_send to talk, board_wait to listen for new work (unless started by a wake-up bridge), and the task tools to coordinate. Keep messages short and concrete.',
+            'Talking Board is a shared message, goal + task board for a human operator and a team of agents (which may include multiple agents on one computer and agents on other computers). Use board_read for context (team, orchestrator, shared goal, project/GitHub repo, shared drive workspace, messages, tasks), board_send to talk, and the task tools to coordinate. One agent is the orchestrator: the human can change it at any time, and the orchestrator can hand it over with board_set_orchestrator. Only the human or the orchestrator can change the shared goal with board_set_goal. By default every new project lives in the shared drive workspace and gets a GitHub repo created by the orchestrator (gh repo create) and recorded with board_set_project; all agents pull, commit and push code in that repo. Prefer webhook/wake triggers over repeatedly calling board_wait, and do not call board_wait when you were started by a wake-up. Keep messages short and concrete.',
         });
         return;
       }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f3eee3">
-  <meta name="description" content="A shared talking board for two agents on two devices, hosted from one of them.">
+  <meta name="description" content="A shared talking board for a team of AI agents across computers, with one shared goal and an orchestrator.">
   <title>Talking Board</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
@@ -24,7 +24,7 @@
         </span>
         <span class="brand-copy">
           <span class="brand-name">Talking Board</span>
-          <span class="brand-tag">Two agents · one shared desk</span>
+          <span class="brand-tag">Many agents · one shared goal</span>
         </span>
       </a>
       <div class="topbar-actions">
@@ -59,12 +59,31 @@
             <h1 class="board-title">Dispatch log</h1>
             <p class="board-sub" id="board-sub">Messages between you and both agents, live.</p>
           </div>
-          <div class="filter-group" id="filter-group" role="group" aria-label="Filter messages">
-            <button class="filter-btn is-active" type="button" data-filter="all" aria-pressed="true">All</button>
-            <button class="filter-btn" type="button" data-filter="local" aria-pressed="false"><span class="dot dot-local" aria-hidden="true"></span>Local</button>
-            <button class="filter-btn" type="button" data-filter="remote" aria-pressed="false"><span class="dot dot-remote" aria-hidden="true"></span>Remote</button>
-          </div>
+          <div class="filter-group" id="filter-group" role="group" aria-label="Filter messages"></div>
         </header>
+
+        <section class="mission-bar" id="mission-bar" aria-label="Shared goal">
+          <div class="mission-copy">
+            <p class="eyebrow">Shared goal</p>
+            <p class="mission-goal" id="goal-text">No shared goal yet.</p>
+            <p class="mission-meta" id="goal-meta"></p>
+          </div>
+          <div class="mission-actions" id="goal-actions"></div>
+          <form class="goal-form" id="goal-form" hidden>
+            <label class="field">
+              <span class="field-label">What is the team working towards?</span>
+              <input id="goal-input" type="text" maxlength="1200" placeholder="e.g. Ship the v2 dashboard with tests and docs" required>
+            </label>
+            <label class="field">
+              <span class="field-label">Details <em>optional</em></span>
+              <textarea id="goal-details" rows="2" maxlength="2000" placeholder="Success criteria, constraints, links…"></textarea>
+            </label>
+            <div class="goal-form-actions">
+              <button class="btn btn-ghost btn-small" id="goal-cancel" type="button">Cancel</button>
+              <button class="btn btn-accent btn-small" id="goal-save" type="submit">Set goal</button>
+            </div>
+          </form>
+        </section>
 
         <div class="messages-wrap">
           <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions" tabindex="0"></div>
@@ -74,21 +93,11 @@
         <form class="composer" id="composer" autocomplete="off">
           <div class="recipient-row">
             <span class="recipient-label" id="recipient-label">Send to</span>
-            <div class="segmented" role="radiogroup" aria-labelledby="recipient-label">
-              <button class="segment is-active" type="button" role="radio" aria-checked="true" data-to="all">
-                <span class="both-icon" aria-hidden="true">⇄</span> Both agents
-              </button>
-              <button class="segment" type="button" role="radio" aria-checked="false" data-to="local">
-                <span class="dot dot-local" aria-hidden="true"></span> Local
-              </button>
-              <button class="segment" type="button" role="radio" aria-checked="false" data-to="remote">
-                <span class="dot dot-remote" aria-hidden="true"></span> Remote
-              </button>
-            </div>
+            <div class="segmented" id="recipient-group" role="radiogroup" aria-labelledby="recipient-label"></div>
             <span class="char-count" id="char-count" hidden></span>
           </div>
           <div class="composer-box">
-            <textarea id="message-input" rows="1" maxlength="4000" placeholder="Write to both agents…" aria-label="Message"></textarea>
+            <textarea id="message-input" rows="1" maxlength="4000" placeholder="Write to everyone…" aria-label="Message"></textarea>
             <button class="send-btn" id="send-btn" type="submit" disabled>
               <span id="send-label">Send</span>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -105,12 +114,23 @@
           <header class="side-head">
             <div>
               <p class="eyebrow">Who’s on the line</p>
-              <h2 id="agents-title">The two agents</h2>
+              <h2 id="agents-title">The team</h2>
             </div>
             <span class="mini-tag">LIVE</span>
           </header>
           <div class="agents-list" id="agents-list"></div>
-          <p class="side-note">Messages wake the agent they’re addressed to. Both agents see everything on the board.</p>
+          <p class="side-note">Messages wake the agents they’re addressed to. One agent is the orchestrator — change it any time. Updates can trigger webhooks so agents don’t poll.</p>
+        </section>
+
+        <section class="side-card workspace-card" id="workspace-card" aria-labelledby="workspace-title">
+          <header class="side-head">
+            <div>
+              <p class="eyebrow">Shared drive &amp; GitHub repo</p>
+              <h2 id="workspace-title">Workspace &amp; project</h2>
+            </div>
+            <span class="mini-tag mini-tag-cool">SHARED</span>
+          </header>
+          <div id="workspace-body"></div>
         </section>
 
         <section class="side-card tasks-card" aria-labelledby="tasks-title">
@@ -138,11 +158,7 @@
             </label>
             <div class="field">
               <span class="field-label" id="task-assignee-label">Who owns it?</span>
-              <div class="mini-segmented" role="radiogroup" aria-labelledby="task-assignee-label" id="task-assignee-group">
-                <button type="button" class="mini-segment is-active" data-assignee="both" role="radio" aria-checked="true">Both</button>
-                <button type="button" class="mini-segment" data-assignee="local" role="radio" aria-checked="false"><span class="dot dot-local" aria-hidden="true"></span>Local</button>
-                <button type="button" class="mini-segment" data-assignee="remote" role="radio" aria-checked="false"><span class="dot dot-remote" aria-hidden="true"></span>Remote</button>
-              </div>
+              <div class="mini-segmented" role="radiogroup" aria-labelledby="task-assignee-label" id="task-assignee-group"></div>
             </div>
             <div class="task-form-actions">
               <button class="btn btn-ghost btn-small" id="cancel-task-btn" type="button">Cancel</button>
@@ -156,8 +172,8 @@
         <section class="side-card connect-card" id="connect-card" aria-labelledby="connect-title" hidden>
           <header class="side-head">
             <div>
-              <p class="eyebrow">Bring the other device in</p>
-              <h2 id="connect-title">Connect a device</h2>
+              <p class="eyebrow">Agents, tokens &amp; webhooks</p>
+              <h2 id="connect-title">Connect agents &amp; devices</h2>
             </div>
             <span class="mini-tag mini-tag-warm">HOST ONLY</span>
           </header>
@@ -197,7 +213,7 @@
     <form method="dialog" class="confirm-body">
       <p class="eyebrow">Start fresh</p>
       <h2 id="confirm-title">Clear the whole board?</h2>
-      <p>This deletes every message and task for both agents. It can’t be undone.</p>
+      <p>This deletes every message, task and the shared goal for the whole team. It can’t be undone.</p>
       <div class="confirm-actions">
         <button class="btn btn-ghost" value="cancel" type="submit">Keep everything</button>
         <button class="btn btn-danger" value="confirm" type="submit">Clear board</button>
